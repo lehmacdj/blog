@@ -5,6 +5,7 @@ date: 2026-11-23 23:15 +0700
 permalink: /7oALGQc2vMHd/micromindfulness-vs-macromindfulness
 redirect_from:
   - /7oALGQc2vMHd
+tags: [mindfulness]
 ---
 
 micromindfulness: moment to moment concentration / awareness, what most people usually mean by mindfulness

@@ -5,6 +5,7 @@ date: 2026-11-23 23:10 +0700
 permalink: /xSQogx2OaLIq/3-kinds-of-focus
 redirect_from:
   - /xSQogx2OaLIq
+tags: ['attention']
 ---
 
 I think this idea originates from James Williams's Stand Out of Our Light: Freedom and Resistance in the Attention Economy.
