@@ -24,6 +24,11 @@ class ImageExportTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        for name, value in (("EXPORT_CACHE", self.root / "cache.json"),
+                            ("_export_cache", None)):
+            patcher = patch.object(blog, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def source(self, name, width, height):
         path = self.root / name
@@ -55,6 +60,20 @@ class ImageExportTests(unittest.TestCase):
         self.assertNotEqual(first, variant)
         self.assertTrue(first.name.startswith("UUID-"))
         self.assertEqual(len(list(output.iterdir())), 2)
+
+    def test_unchanged_source_reuses_export_without_rendering(self):
+        source = self.source("photo.png", 24, 12)
+        output = self.root / "blog"
+        first, _ = blog.export_photo_image(source, "UUID", directory=output)
+        blog._export_cache = None  # a later run reads the cache from disk
+        with patch.object(blog, "_render_image",
+                          side_effect=AssertionError("re-rendered")):
+            again, added = blog.export_photo_image(source, "UUID", directory=output)
+        self.assertEqual((again, added), (first, False))
+        source.write_bytes(png(12, 12))
+        changed, added = blog.export_photo_image(source, "UUID", directory=output)
+        self.assertTrue(added)
+        self.assertNotEqual(changed, first)
 
     def test_failed_export_keeps_previous_good_file(self):
         source = self.source("source.png", 24, 12)

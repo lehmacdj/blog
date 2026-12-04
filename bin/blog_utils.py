@@ -22,6 +22,9 @@ TAGS_DIR = BLOG_DIR / "tagged"
 IMAGES_DIR = BLOG_DIR / "images"
 BASE_URL = "https://unformeddelta.wiki"
 MAX_IMAGE_SIZE = 2048
+# Maps a source image's content hash to its export, so unchanged photos
+# aren't re-rendered on every sync. Safe to delete.
+EXPORT_CACHE = BLOG_DIR / ".image-export-cache.json"
 
 
 def error_text(error: Exception) -> str:
@@ -581,18 +584,38 @@ def export_photo_image(
     """
     suffix = image_suffix(source)
     output = directory if directory is not None else IMAGES_DIR
+    cache = _load_export_cache()
+    key = f"{uuid}:{hashlib.sha256(source.read_bytes()).hexdigest()}"
+    cached = cache.get(key)
+    if cached and (output / cached).is_file():
+        return output / cached, False
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".photo-", dir=output) as scratch:
         staged = Path(scratch) / ("image" + suffix)
         _render_image(source, staged)
         digest = hashlib.sha256(staged.read_bytes()).hexdigest()[:16]
         dest = output / f"{uuid}-{digest}{suffix}"
-        if dest.exists():
-            if dest.read_bytes() != staged.read_bytes():
-                raise ValueError(f"Conflicting image fingerprint: {dest.name}")
-            return dest, False
-        staged.replace(dest)
-        return dest, True
+        fresh = not dest.exists()
+        if fresh:
+            staged.replace(dest)
+        elif dest.read_bytes() != staged.read_bytes():
+            raise ValueError(f"Conflicting image fingerprint: {dest.name}")
+    cache[key] = dest.name
+    EXPORT_CACHE.write_text(json.dumps(cache, indent=2, sort_keys=True) + "\n")
+    return dest, fresh
+
+
+_export_cache: dict[str, str] | None = None
+
+
+def _load_export_cache() -> dict[str, str]:
+    global _export_cache
+    if _export_cache is None:
+        try:
+            _export_cache = json.loads(EXPORT_CACHE.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            _export_cache = {}
+    return _export_cache
 
 
 def image_size(path: Path) -> tuple[int, int]:

@@ -5,3 +5,6 @@ _site
 _drafts
 # photos opted out of publishing by bin/sync-photos; kept private
 /_ignored-photos.txt
+
+# source-hash -> export name cache for bin/blog_utils.export_photo_image
+/.image-export-cache.json
