@@ -12,10 +12,12 @@ PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrary"
 CORE_DATA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 
 # Still images (ZKIND = 0) that are not trashed or hidden.
+# ZKINDSUBTYPE = 2 marks Live Photos (PHAssetMediaSubtypePhotoLive).
+LIVE_PHOTO_SUBTYPE = 2
 PHOTOS_QUERY = """
 SELECT a.ZUUID, a.ZDATECREATED, aa.ZTIMEZONEOFFSET, a.ZDIRECTORY,
        a.ZFILENAME, aa.ZORIGINALFILENAME, a.ZADJUSTMENTSSTATE,
-       d.ZLONGDESCRIPTION
+       a.ZKINDSUBTYPE, d.ZLONGDESCRIPTION
 FROM ZASSET a
 JOIN ZADDITIONALASSETATTRIBUTES aa ON aa.ZASSET = a.Z_PK
 LEFT JOIN ZASSETDESCRIPTION d ON d.ZASSETATTRIBUTES = aa.Z_PK
@@ -37,6 +39,7 @@ class Photo:
     source: Path
     caption: str
     keywords: list[str] = field(default_factory=list)
+    live_video: Path | None = None
 
 
 def normalize_caption(caption: str) -> str:
@@ -47,13 +50,25 @@ def normalize_caption(caption: str) -> str:
 
 def _image_source(row) -> Path:
     """The edited render if the photo was edited, else the original."""
-    _, _, _, directory, filename, _, adjustments, _ = row
+    uuid, _, _, directory, filename, _, adjustments, _, _ = row
     if adjustments:
-        uuid = row[0]
         renders = PHOTOS_LIBRARY / "resources" / "renders" / directory
         for render in sorted(renders.glob(f"{uuid}_1_201_a.*")):
             return render
     return PHOTOS_LIBRARY / "originals" / directory / filename
+
+
+def _live_video_source(row) -> Path | None:
+    """The Live Photo companion movie (edited render if present, else
+    original), or None for non-Live Photos."""
+    uuid, _, _, directory, _, _, adjustments, subtype, _ = row
+    if subtype != LIVE_PHOTO_SUBTYPE:
+        return None
+    if adjustments:
+        renders = PHOTOS_LIBRARY / "resources" / "renders" / directory
+        for render in sorted(renders.glob(f"{uuid}_2_100_a.*")):
+            return render
+    return PHOTOS_LIBRARY / "originals" / directory / f"{uuid}_3.mov"
 
 
 def _keywords_query(db: sqlite3.Connection) -> str:
@@ -112,16 +127,17 @@ def load_photos() -> list[Photo]:
 
     photos = []
     for row in rows:
-        uuid, created, tz_offset, *_, original, _, caption = row
+        uuid, created, tz_offset, _, filename, original, _, _, caption = row
         tz = timezone(timedelta(seconds=tz_offset or 0))
         taken = (CORE_DATA_EPOCH + timedelta(seconds=created)).astimezone(tz)
         photos.append(Photo(
             uuid=uuid,
             taken=taken,
-            original_filename=original or row[4],
+            original_filename=original or filename,
             source=_image_source(row),
             caption=normalize_caption(caption or ""),
             keywords=keywords.get(uuid, []),
+            live_video=_live_video_source(row),
         ))
     return photos
 

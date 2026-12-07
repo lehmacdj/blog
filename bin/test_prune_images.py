@@ -16,12 +16,13 @@ class PruneImagesTests(unittest.TestCase):
             assets = root / "images"
             assets.mkdir()
             for name in ("cover.png", "a b.png", "x&y.svg", "draft.jpeg",
-                         "old.jpeg", "video.mov"):
+                         "old.jpeg", "used.mp4", "old.mp4", "video.mov"):
                 (assets / name).write_bytes(b"\xff")
             (root / "note.md").write_text(
                 '---\nimage: /images/cover.png\n---\n'
                 '![alt](/images/a%20b.png)\n'
                 '<img src="/images/x&amp;y.svg">\n'
+                '<video><source src="/images/used.mp4"></video>\n'
             )
             (root / "_drafts").mkdir()
             (root / "_drafts/draft.md").write_text('![](images/draft.jpeg)')
@@ -31,14 +32,16 @@ class PruneImagesTests(unittest.TestCase):
                     '<img src="/images/old.jpeg">',
                 )
             unused = self.script["unused_images"](root)
-            self.assertEqual(unused, [assets / "old.jpeg"])
+            self.assertEqual(unused, [assets / "old.jpeg", assets / "old.mp4"])
             with patch.dict(self.script["main"].__globals__, {"BLOG_DIR": root}):
                 with patch("sys.argv", ["prune-images"]):
                     self.script["main"]()
                 self.assertTrue((assets / "old.jpeg").exists())
+                self.assertTrue((assets / "old.mp4").exists())
                 with patch("sys.argv", ["prune-images", "--apply"]):
                     self.script["main"]()
             self.assertEqual(self.script["unused_images"](root), [])
+            self.assertTrue((assets / "used.mp4").exists())
             self.assertTrue((assets / "video.mov").exists())
 
     def test_keeps_referenced_variants_css_assets_and_symlinks(self):

@@ -40,11 +40,18 @@ ul, ol, dl, figure,
 
 
 /**
- * Images
+ * Images and videos
  */
 img {
     max-width: 100%;
     vertical-align: middle;
+}
+
+video {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin-bottom: $spacing-unit * 0.5;
 }
 
 

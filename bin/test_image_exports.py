@@ -1,4 +1,6 @@
+import json
 import struct
+import subprocess
 import tempfile
 import unittest
 import zlib
@@ -98,6 +100,67 @@ class ImageExportTests(unittest.TestCase):
         )
         self.assertEqual(blog.parse_frontmatter(frontmatter)[0]["image"], cover)
         self.assertEqual(copied, [exported])
+
+    def mov_source(self, name: str) -> Path:
+        path = self.root / name
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=0.5:size=64x48:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+                "-metadata", "location=+37.7749-122.4194/",
+                "-metadata", "make=Apple",
+                "-c:v", "libx264", "-c:a", "pcm_s16le",
+                str(path),
+            ],
+            check=True, capture_output=True,
+        )
+        return path
+
+    def probe(self, path: Path) -> dict:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-print_format", "json",
+                "-show_format", "-show_streams", str(path),
+            ],
+            text=True,
+        )
+        return json.loads(out)
+
+    def test_video_export_strips_audio_and_metadata_and_caches(self):
+        source = self.mov_source("live.mov")
+        output = self.root / "blog"
+        muted, added = blog.export_photo_video(source, "UUID", directory=output)
+        self.assertTrue(added)
+        self.assertTrue(muted.name.startswith("UUID-"))
+        self.assertEqual(muted.suffix, ".mp4")
+
+        info = self.probe(muted)
+        codecs = [s["codec_type"] for s in info["streams"]]
+        self.assertEqual(codecs, ["video"])
+        self.assertEqual(info["streams"][0]["codec_name"], "h264")
+        tags = info["format"].get("tags", {})
+        self.assertNotIn("location", tags)
+        self.assertNotIn("make", tags)
+
+        blog._export_cache = None
+        with patch.object(blog, "_render_video",
+                          side_effect=AssertionError("re-rendered")):
+            again, reused = blog.export_photo_video(
+                source, "UUID", directory=output,
+            )
+        self.assertEqual((again, reused), (muted, False))
+
+        with_audio, added_audio = blog.export_photo_video(
+            source, "UUID", audio=True, directory=output,
+        )
+        self.assertTrue(added_audio)
+        self.assertNotEqual(with_audio, muted)
+        audio_codecs = [
+            (s["codec_type"], s["codec_name"])
+            for s in self.probe(with_audio)["streams"]
+        ]
+        self.assertEqual(audio_codecs, [("video", "h264"), ("audio", "aac")])
 
 
 if __name__ == "__main__":

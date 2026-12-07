@@ -1,7 +1,47 @@
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from photos import _keywords_query, normalize_caption
+import photos
+from photos import _keywords_query, _live_video_source, normalize_caption
+
+
+class LiveVideoSourceTests(unittest.TestCase):
+    def row(self, uuid="U1", directory="5", adjustments=0, subtype=2):
+        return (uuid, 0, 0, directory, f"{uuid}.heic", "IMG_1.HEIC",
+                adjustments, subtype, "")
+
+    def test_non_live_photo_returns_none(self):
+        self.assertIsNone(_live_video_source(self.row(subtype=0)))
+
+    def test_unedited_live_photo_uses_original_mov(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp)
+            with patch.object(photos, "PHOTOS_LIBRARY", lib):
+                self.assertEqual(
+                    _live_video_source(self.row(adjustments=0, subtype=2)),
+                    lib / "originals" / "5" / "U1_3.mov",
+                )
+
+    def test_edited_live_photo_prefers_render_then_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp)
+            with patch.object(photos, "PHOTOS_LIBRARY", lib):
+                self.assertEqual(
+                    _live_video_source(self.row(adjustments=2, subtype=2)),
+                    lib / "originals" / "5" / "U1_3.mov",
+                )
+                render = (
+                    lib / "resources" / "renders" / "5" / "U1_2_100_a.mov"
+                )
+                render.parent.mkdir(parents=True)
+                render.write_bytes(b"")
+                self.assertEqual(
+                    _live_video_source(self.row(adjustments=2, subtype=2)),
+                    render,
+                )
 
 
 class KeywordsQueryTests(unittest.TestCase):

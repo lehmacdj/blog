@@ -6,6 +6,7 @@ Usage: ./sync-photos           # update published photos from the library
        ./sync-photos triage    # decide which captioned photos to publish
        ./sync-photos list      # list photos that haven't been triaged
        ./sync-photos publish <uuid> [--title TITLE] [--tags TAGS]
+                                    [--movie {loop,once} [--audio]]
        ./sync-photos ignore <uuid> ...
 
 Any photo with a caption is a candidate. Nothing from the library enters the
@@ -33,6 +34,7 @@ every run sets the photo's keywords to the post's tags (without the implied
 
 import argparse
 import contextlib
+import html
 import os
 import random
 import re
@@ -41,11 +43,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from photos import Photo, load_photos, set_caption, set_keywords
 from image_captions import CaptionSync, choose_alt
-from image_markup import images, markdown_alt, marker, plain_text
+from image_markup import MARKER, images, markdown_alt, marker, plain_text
 
 from blog_utils import (
     BASE_URL,
@@ -57,6 +59,7 @@ from blog_utils import (
     commit_if_pending,
     error_text,
     export_photo_image,
+    export_photo_video,
     extract_note_id,
     jj_tug,
     parse_frontmatter,
@@ -69,6 +72,10 @@ from blog_utils import (
 IGNORED_FILE = BLOG_DIR / "_ignored-photos.txt"
 PHOTO_TAG = "photo"
 MAX_TITLE_LENGTH = 60
+MOVIE_MODES = ("loop", "once")
+VIDEO_SOURCE = re.compile(
+    r'<source\b[^>]*\bsrc=(["\'])(.*?)\1', re.IGNORECASE | re.DOTALL,
+)
 
 
 def read_ignored() -> set[str]:
@@ -103,19 +110,52 @@ def caption_summary(caption: str) -> str:
     return cut.rstrip(" ,;:.-") + "…"
 
 
+def parse_movie_mode(value: str | None) -> str | None:
+    if not value:
+        return None
+    mode = value.strip().lower()
+    if mode not in MOVIE_MODES:
+        raise ValueError(
+            f"unsupported movie mode {value!r} (expected 'loop' or 'once')"
+        )
+    return mode
+
+
 def note_body(
     image_name: str, caption: str, *, uuid: str = "",
-    alt: str | None = None,
+    alt: str | None = None, video_name: str | None = None,
+    movie: str | None = None,
 ) -> str:
-    path = f"</images/{image_name}>" if " " in image_name else (
-        f"/images/{image_name}"
-    )
     # Each line of a caption is its own paragraph, so line breaks survive
     # Markdown rendering.
     paragraphs = [line.strip() for line in caption.splitlines()]
     text = "\n\n".join(p for p in paragraphs if p)
     link = marker(uuid, manual=alt is not None) if uuid else ""
-    alt_text = markdown_alt(caption if alt is None else alt)
+    raw_alt = caption if alt is None else alt
+    mode = parse_movie_mode(movie)
+    if mode:
+        if not video_name:
+            raise ValueError("video_name is required for a movie note body")
+        poster_url = html.escape(quote(f"/images/{image_name}"), quote=True)
+        video_url = html.escape(quote(f"/images/{video_name}"), quote=True)
+        alt_plain = plain_text(raw_alt)
+        alt_attr = html.escape(alt_plain, quote=True)
+        aria = f' aria-label="{alt_attr}"' if alt_plain else ""
+        attrs = (
+            "controls autoplay loop muted playsinline"
+            if mode == "loop" else "controls playsinline"
+        )
+        media = (
+            f'<video {attrs} poster="{poster_url}"{aria}>'
+            f'<source src="{video_url}" type="video/mp4">'
+            f'<img src="{poster_url}" alt="{alt_attr}">'
+            f"</video>{link}"
+        )
+        return f"{media}\n\n{text}\n"
+    path = f"</images/{image_name}>" if " " in image_name else (
+        f"/images/{image_name}"
+    )
+    alt_text = markdown_alt(raw_alt)
     return f"![{alt_text}]({path}){link}\n\n{text}\n"
 
 
@@ -147,8 +187,10 @@ def parse_tag_input(text: str) -> list[str]:
 def photo_frontmatter(
     note_id: str, title: str | None, caption: str, date: str,
     image_name: str, uuid: str, tags: list[str] = (),
+    *, movie: str | None = None, audio: bool = False,
 ) -> str:
     """Frontmatter for a photo note; title None makes it untitled."""
+    mode = parse_movie_mode(movie)
     lines = ["---", "layout: post"]
     if title:
         slug = slugify(title)
@@ -170,8 +212,12 @@ def photo_frontmatter(
         f"tags: [{', '.join([PHOTO_TAG, *tags])}]",
         f"image: /images/{image_name}",
         f"photo: {uuid}",
-        "---",
     ]
+    if mode:
+        lines.append(f"movie: {mode}")
+        if audio:
+            lines.append("movie_audio: true")
+    lines.append("---")
     return "\n".join(lines)
 
 
@@ -179,28 +225,49 @@ def photo_note_name(note_id: str, title: str | None) -> str:
     return f"{note_id}-{slugify(title)}.md" if title else f"{note_id}.md"
 
 
+def _require_live_video(photo: Photo) -> Path:
+    if photo.live_video is None:
+        raise ValueError(f"photo {photo.uuid} is not a Live Photo")
+    if not photo.live_video.exists():
+        raise FileNotFoundError(
+            "Live Photo video isn't in the library (it may only be in "
+            f"iCloud): {photo.live_video}"
+        )
+    return photo.live_video
+
+
 def publish_photo(
     photo: Photo, title: str | None, tags: list[str] = (),
-    *, alt: str | None = None,
+    *, alt: str | None = None, movie: str | None = None,
+    audio: bool = False,
 ) -> str:
-    """Write the image and note for photo; title None makes it untitled.
-    Returns the published URL."""
+    """Write the image (and optional Live Photo movie) and note for photo;
+    title None makes it untitled. Returns the published URL."""
+    mode = parse_movie_mode(movie)
+    if audio and not mode:
+        raise ValueError("audio option requires a movie mode (loop or once)")
     if not photo.source.exists():
         raise FileNotFoundError(
             f"image file isn't in the library (it may only be in iCloud): "
             f"{photo.source}"
         )
+    live_video = _require_live_video(photo) if mode else None
     note_id = new_note_id()
     image_path, _ = export_photo_image(photo.source, photo.uuid)
     image_name = image_path.name
+    video_name = (
+        export_photo_video(live_video, photo.uuid, audio=audio)[0].name
+        if live_video else None
+    )
 
     frontmatter = photo_frontmatter(
         note_id, title, photo.caption, post_date(photo), image_name,
-        photo.uuid, tags,
+        photo.uuid, tags, movie=mode, audio=audio,
     )
     path = NOTES_DIR / photo_note_name(note_id, title)
     path.write_text(frontmatter + "\n\n" + note_body(
         image_name, photo.caption, uuid=photo.uuid, alt=alt,
+        video_name=video_name, movie=mode,
     ))
     print(f"Created: _notes/{path.name}")
     permalink = parse_frontmatter(frontmatter + "\n")[0]["permalink"]
@@ -219,29 +286,65 @@ def _set_field(frontmatter: str, key: str, value: str) -> str:
     )
 
 
+def _body_media_info(body: str) -> tuple[str, str, bool, str | None] | None:
+    """Extract (alt, uuid, manual, existing_video_name) from a photo note body."""
+    refs = images(body)
+    if not refs:
+        return None
+    image = refs[0]
+    uuid, manual = image.uuid, image.manual
+    if not uuid:
+        video_end = re.match(r"\s*</video>", body[image.end:], re.IGNORECASE)
+        if video_end:
+            attached = MARKER.match(body, image.end + video_end.end())
+            if attached:
+                uuid = attached[1]
+                manual = bool(attached[2])
+    src_match = VIDEO_SOURCE.search(body)
+    video_name = (
+        unquote(html.unescape(src_match[2])).removeprefix("/images/")
+        if src_match else None
+    )
+    return image.alt, uuid, manual, video_name
+
+
 def refresh_note(photo: Photo, note_path: Path) -> bool:
     """Update a published note from the photo in the library: its date,
-    its caption body, and for an untitled note its caption summary title.
-    A chosen title and the image are left alone. Returns True if changed."""
+    its caption body, its Live Photo movie when `movie:` is set, and for an
+    untitled note its caption summary title. A chosen title and the still
+    image are left alone. Returns True if changed."""
     content = note_path.read_text()
     metadata, body = parse_frontmatter(content)
     image_name = metadata.get("image", "").removeprefix("/images/")
-    refs = images(body)
+    mode = parse_movie_mode(metadata.get("movie"))
+    audio = metadata.get("movie_audio", "").strip().lower() == "true"
+    media = _body_media_info(body)
     alt = None
-    if refs:
-        image = refs[0]
-        if image.manual:
-            alt = image.alt
-        elif (not image.uuid and image.alt
-              and plain_text(image.alt) != plain_text(photo.caption)):
+    existing_video = None
+    if media:
+        body_alt, body_uuid, body_manual, existing_video = media
+        if body_manual:
+            alt = body_alt
+        elif (not body_uuid and body_alt
+              and plain_text(body_alt) != plain_text(photo.caption)):
             chosen, manual = choose_alt(
-                image_name, image.alt, photo.caption, True,
+                image_name, body_alt, photo.caption, True,
             )
             if manual:
                 alt = chosen
             elif chosen != photo.caption:
                 set_caption(photo, chosen)
                 photo.caption = chosen
+    video_name = None
+    if mode:
+        if photo.live_video and photo.live_video.exists():
+            video_name = export_photo_video(
+                photo.live_video, photo.uuid, audio=audio,
+            )[0].name
+        elif existing_video:
+            video_name = existing_video
+        else:
+            _require_live_video(photo)
     frontmatter = content[: len(content) - len(body)]
     frontmatter = _set_field(frontmatter, "date", post_date(photo))
     if metadata.get("untitled") == "true" and photo.caption:
@@ -249,6 +352,7 @@ def refresh_note(photo: Photo, note_path: Path) -> bool:
         frontmatter = _set_field(frontmatter, "title", summary)
     new_content = frontmatter + note_body(
         image_name, photo.caption, uuid=photo.uuid, alt=alt,
+        video_name=video_name, movie=mode,
     )
     if new_content == content:
         return False
@@ -320,11 +424,17 @@ def describe(photo: Photo) -> str:
     return f"{photo.uuid}  {taken}  {photo.original_filename}"
 
 
-def preview(photo: Photo) -> subprocess.Popen | None:
-    """Show photo in Quick Look; returns the process to close later."""
+def preview(photo: Photo, *, movie: bool = False) -> subprocess.Popen | None:
+    """Show photo (or its Live Photo movie) in Quick Look; returns the
+    process to close later."""
+    target = (
+        photo.live_video
+        if movie and photo.live_video and photo.live_video.exists()
+        else photo.source
+    )
     try:
         return subprocess.Popen(
-            ["qlmanage", "-p", str(photo.source)],
+            ["qlmanage", "-p", str(target)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except OSError as e:
@@ -468,9 +578,32 @@ def edit_caption(photo: Photo) -> None:
     print("  " + photo.caption.replace("\n", "\n  "))
 
 
+def ask_movie(
+    current: str | None, audio: bool,
+) -> tuple[str | None, bool]:
+    """Choose Live Photo movie mode and audio setting."""
+    answer = ask(
+        "  Live Photo movie — [l]oop, [o]nce, [s]till (Enter to keep): "
+    ).lower()
+    if not answer:
+        return current, audio
+    if answer.startswith("s"):
+        return None, False
+    if answer.startswith("l"):
+        mode = "loop"
+    elif answer.startswith("o"):
+        mode = "once"
+    else:
+        print("  Unrecognized choice; keeping current setting.")
+        return current, audio
+    keep_audio = ask("  Keep audio? [y/N]: ").lower().startswith("y")
+    return mode, keep_audio
+
+
 TRIAGE_HELP = """\
   p  publish this photo untitled (you can edit its tags first)
   t  publish this photo with a title (and tags)
+  m  expose Live Photo as a movie (loop or once; off by default)
   e  edit the caption (saved back to Photos)
   i  ignore: never offer this photo again
   s  skip: decide later
@@ -495,6 +628,8 @@ def triage(photos: list[Photo]) -> tuple[list[str], int]:
     for index, photo in enumerate(pending, start=1):
         print(f"\n[{index}/{len(pending)}] {describe(photo)}")
         print("  " + photo.caption.replace("\n", "\n  "))
+        movie: str | None = None
+        audio = False
         proc = preview(photo)
         try:
             while True:
@@ -528,8 +663,11 @@ def triage(photos: list[Photo]) -> tuple[list[str], int]:
                     if tags is None:
                         continue
                     try:
-                        url = publish_photo(photo, title, tags, alt=alt or None)
-                    except (FileNotFoundError,
+                        url = publish_photo(
+                            photo, title, tags, alt=alt or None,
+                            movie=movie, audio=audio,
+                        )
+                    except (FileNotFoundError, ValueError,
                             subprocess.CalledProcessError) as e:
                         print(f"  Error: couldn't publish: {error_text(e)}")
                         continue
@@ -538,6 +676,21 @@ def triage(photos: list[Photo]) -> tuple[list[str], int]:
                         title or caption_summary(photo.caption)
                     )
                     break
+                if choice == "m":
+                    if photo.live_video is None:
+                        print("  This photo isn't a Live Photo.")
+                        continue
+                    prev_movie = movie
+                    movie, audio = ask_movie(movie, audio)
+                    if movie:
+                        sound = "with audio" if audio else "muted"
+                        print(f"  Will publish as a {movie} movie ({sound}).")
+                    else:
+                        print("  Will publish as a still photo.")
+                    if bool(movie) != bool(prev_movie):
+                        close_preview(proc)
+                        proc = preview(photo, movie=bool(movie))
+                    continue
                 if choice == "e":
                     edit_caption(photo)
                     continue
@@ -550,7 +703,7 @@ def triage(photos: list[Photo]) -> tuple[list[str], int]:
                     break
                 if choice == "v":
                     close_preview(proc)
-                    proc = preview(photo)
+                    proc = preview(photo, movie=bool(movie))
                     continue
                 if choice == "q":
                     return published_titles, ignored_count
@@ -657,9 +810,20 @@ def main():
         help=f"comma separated tags besides {PHOTO_TAG} "
         "(default: the photo's keywords in Photos)",
     )
+    pub.add_argument(
+        "--movie", choices=MOVIE_MODES,
+        help="expose a Live Photo as a looping or single playback movie",
+    )
+    pub.add_argument(
+        "--audio", action="store_true",
+        help="keep Live Photo audio (only valid with --movie)",
+    )
     ign = sub.add_parser("ignore", help="never offer these photos again")
     ign.add_argument("uuids", nargs="+")
     args = parser.parse_args()
+
+    if args.command == "publish" and args.audio and not args.movie:
+        sys.exit("Error: --audio requires --movie")
 
     all_photos = load_photos()
     photos = [photo for photo in all_photos if photo.caption]
@@ -686,9 +850,13 @@ def main():
             ", ".join(photo.keywords) if args.tags is None else args.tags
         )
         try:
-            url = publish_photo(photo, args.title or None, tags, alt=args.alt)
+            url = publish_photo(
+                photo, args.title or None, tags, alt=args.alt,
+                movie=args.movie, audio=args.audio,
+            )
             print(f"Published: {url}")
-        except (FileNotFoundError, subprocess.CalledProcessError) as e:
+        except (FileNotFoundError, ValueError,
+                subprocess.CalledProcessError) as e:
             sys.exit(f"Error: couldn't publish {photo.uuid}: {error_text(e)}")
         published = [args.title or caption_summary(photo.caption)]
     elif args.command == "ignore":

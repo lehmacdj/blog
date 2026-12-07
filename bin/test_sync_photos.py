@@ -31,13 +31,14 @@ class SyncPhotosTests(unittest.TestCase):
         self.g.update(self.saved)
         self.tmp.cleanup()
 
-    def photo(self, uuid: str, caption: str):
+    def photo(self, uuid: str, caption: str, *, live_video: Path | None = None):
         return self.g["Photo"](
             uuid=uuid,
             taken=datetime(2026, 1, 1, tzinfo=timezone.utc),
             original_filename="IMG_0001.HEIC",
             source=Path("/nonexistent.heic"),
             caption=caption,
+            live_video=live_video,
         )
 
     def test_caption_summary_uses_short_first_line(self):
@@ -293,6 +294,165 @@ class SyncPhotosTests(unittest.TestCase):
         self.assertIn("Tags: old, sunset (new)", output.getvalue())
         publish.assert_called_once_with(
             photo, "A title", ["sunset", "travel"], alt="A description",
+            movie=None, audio=False,
+        )
+
+    def test_movie_note_body_loop_and_once(self):
+        loop_body = self.g["note_body"](
+            "U1-img.jpeg", 'Wave "hi"\nline two', uuid="U1",
+            video_name="U1-vid.mp4", movie="loop",
+        )
+        self.assertEqual(
+            loop_body,
+            '<video controls autoplay loop muted playsinline '
+            'poster="/images/U1-img.jpeg" aria-label="Wave &quot;hi&quot; '
+            'line two"><source src="/images/U1-vid.mp4" type="video/mp4">'
+            '<img src="/images/U1-img.jpeg" alt="Wave &quot;hi&quot; '
+            'line two"></video> <!-- photo-alt: U1 -->\n\n'
+            'Wave "hi"\n\nline two\n',
+        )
+        once_body = self.g["note_body"](
+            "U1-img.jpeg", "Caption", uuid="U1", alt="",
+            video_name="U1-vid.mp4", movie="once",
+        )
+        self.assertEqual(
+            once_body,
+            '<video controls playsinline poster="/images/U1-img.jpeg">'
+            '<source src="/images/U1-vid.mp4" type="video/mp4">'
+            '<img src="/images/U1-img.jpeg" alt=""></video> '
+            '<!-- photo-alt: U1 manual -->\n\nCaption\n',
+        )
+
+    def test_movie_frontmatter_only_includes_movie_fields_when_set(self):
+        still = self.g["photo_frontmatter"](
+            "abc", None, "c", "d", "abc.jpeg", "U1",
+        )
+        self.assertNotIn("movie:", still)
+        self.assertNotIn("movie_audio:", still)
+
+        loop_muted = self.g["photo_frontmatter"](
+            "abc", None, "c", "d", "abc.jpeg", "U1", movie="loop",
+        )
+        self.assertIn("movie: loop\n", loop_muted)
+        self.assertNotIn("movie_audio:", loop_muted)
+
+        once_audio = self.g["photo_frontmatter"](
+            "abc", None, "c", "d", "abc.jpeg", "U1",
+            movie="once", audio=True,
+        )
+        self.assertIn("movie: once\n", once_audio)
+        self.assertIn("movie_audio: true\n", once_audio)
+
+    def test_publish_photo_validates_live_photo_requirements(self):
+        root = Path(self.tmp.name)
+        still = root / "still.heic"
+        still.write_bytes(b"img")
+
+        photo = self.photo("U1", "c")
+        photo.source = still
+        with self.assertRaisesRegex(ValueError, "not a Live Photo"):
+            self.g["publish_photo"](photo, None, movie="loop")
+
+        photo.live_video = root / "missing.mov"
+        with self.assertRaisesRegex(FileNotFoundError, "iCloud"):
+            self.g["publish_photo"](photo, None, movie="once")
+
+        with self.assertRaisesRegex(ValueError, "audio"):
+            self.g["publish_photo"](photo, None, audio=True)
+
+    def test_refresh_note_preserves_movie_and_manual_alt_when_offline(self):
+        for alt in ("Manual description", ""):
+            with self.subTest(alt=alt):
+                note = self.g["NOTES_DIR"] / "abc.md"
+                note.write_text(
+                    self.g["photo_frontmatter"](
+                        "abc", None, "old", "2026-01-01 00:00 +0000",
+                        "U1-img.jpeg", "U1", movie="loop",
+                    ) + "\n\n" + self.g["note_body"](
+                        "U1-img.jpeg", "old", uuid="U1", alt=alt,
+                        video_name="U1-vid.mp4", movie="loop",
+                    )
+                )
+                # No local live_video: existing exported mp4 is preserved.
+                photo = self.photo("U1", "new caption")
+                self.assertTrue(self.g["refresh_note"](photo, note))
+                self.assertFalse(self.g["refresh_note"](photo, note))
+                text = note.read_text()
+                self.assertIn('<source src="/images/U1-vid.mp4"', text)
+                self.assertIn("<!-- photo-alt: U1 manual -->", text)
+                self.assertIn(f'alt="{alt}"', text)
+                self.assertTrue(text.endswith("\n\nnew caption\n"))
+
+    def test_refresh_note_converts_between_still_and_movie_via_frontmatter(self):
+        root = Path(self.tmp.name)
+        mov = root / "U1_3.mov"
+        mov.write_bytes(b"mov")
+        photo = self.photo("U1", "hello", live_video=mov)
+
+        note = self.g["NOTES_DIR"] / "abc.md"
+        note.write_text(
+            self.g["photo_frontmatter"](
+                "abc", None, "hello", "2026-01-01 00:00 +0000",
+                "U1-img.jpeg", "U1", movie="once", audio=True,
+            ) + "\n\n" + self.g["note_body"](
+                "U1-img.jpeg", "hello", uuid="U1",
+            )
+        )
+        exported = Mock(return_value=(Path("/tmp/U1-exported.mp4"), True))
+        with patch.dict(self.g, {"export_photo_video": exported}):
+            self.assertTrue(self.g["refresh_note"](photo, note))
+        exported.assert_called_once_with(mov, "U1", audio=True)
+        self.assertIn(
+            '<video controls playsinline poster="/images/U1-img.jpeg"',
+            note.read_text(),
+        )
+        self.assertIn('<source src="/images/U1-exported.mp4"', note.read_text())
+
+        # Removing movie: from frontmatter reverts back to still image.
+        note.write_text(
+            self.g["photo_frontmatter"](
+                "abc", None, "hello", "2026-01-01 00:00 +0000",
+                "U1-img.jpeg", "U1",
+            ) + "\n\n" + self.g["parse_frontmatter"](note.read_text())[1]
+        )
+        self.assertTrue(self.g["refresh_note"](photo, note))
+        self.assertIn(
+            "![hello](/images/U1-img.jpeg) <!-- photo-alt: U1 -->",
+            note.read_text(),
+        )
+
+    def test_triage_movie_option_for_live_and_still_photos(self):
+        root = Path(self.tmp.name)
+        mov = root / "U1_3.mov"
+        mov.write_bytes(b"mov")
+        still_photo = self.photo("U0", "Still")
+        live_photo = self.photo("U1", "Live", live_video=mov)
+        publish = Mock(return_value="/abc")
+        previews = []
+        output = io.StringIO()
+        with (
+            patch.dict(self.g, {
+                "collect_all_tags": lambda: {"photo"},
+                "preview": lambda photo, movie=False: previews.append(
+                    (photo.uuid, movie)
+                ),
+                "publish_photo": publish,
+            }),
+            patch("builtins.input", side_effect=[
+                "m", "s",  # still photo: 'm' warns, then skip
+                "m", "l", "y", "p", "", "",  # live photo: loop + audio, publish
+            ]),
+            contextlib.redirect_stdout(output),
+        ):
+            result = self.g["triage"]([still_photo, live_photo])
+        self.assertEqual(result, (["Live"], 0))
+        self.assertIn("isn't a Live Photo", output.getvalue())
+        self.assertIn(
+            "Will publish as a loop movie (with audio).", output.getvalue(),
+        )
+        self.assertEqual(previews, [("U0", False), ("U1", False), ("U1", True)])
+        publish.assert_called_once_with(
+            live_photo, None, [], alt=None, movie="loop", audio=True,
         )
 
     def test_sync_keywords_sets_post_tags(self):

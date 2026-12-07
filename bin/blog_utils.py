@@ -605,6 +605,62 @@ def export_photo_image(
     return dest, fresh
 
 
+def _render_video(source: Path, dest: Path, *, audio: bool = False) -> None:
+    """Export a browser-compatible, metadata-free H.264 MP4, bounded to
+    MAX_IMAGE_SIZE on its longest side."""
+    scale = (
+        f"scale=min({MAX_IMAGE_SIZE}\\,iw):min({MAX_IMAGE_SIZE}\\,ih)"
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+        ":out_range=tv,format=yuv420p"
+    )
+    audio_args = (
+        ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k"]
+        if audio else ["-an"]
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(source),
+            "-map", "0:v:0", *audio_args,
+            "-vf", scale,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-crf", "23", "-preset", "medium",
+            "-movflags", "+faststart",
+            "-map_metadata", "-1", "-map_chapters", "-1",
+            str(dest),
+        ],
+        check=True, capture_output=True, timeout=120,
+    )
+
+
+def export_photo_video(
+    source: Path, uuid: str, *, audio: bool = False,
+    directory: Path | None = None,
+) -> tuple[Path, bool]:
+    """Export a Live Photo companion movie to a fingerprinted MP4, caching
+    by source hash and audio mode."""
+    output = directory if directory is not None else IMAGES_DIR
+    cache = _load_export_cache()
+    mode = "audio" if audio else "muted"
+    key = f"video:{uuid}:{mode}:{hashlib.sha256(source.read_bytes()).hexdigest()}"
+    cached = cache.get(key)
+    if cached and (output / cached).is_file():
+        return output / cached, False
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".video-", dir=output) as scratch:
+        staged = Path(scratch) / "video.mp4"
+        _render_video(source, staged, audio=audio)
+        digest = hashlib.sha256(staged.read_bytes()).hexdigest()[:16]
+        dest = output / f"{uuid}-{digest}.mp4"
+        fresh = not dest.exists()
+        if fresh:
+            staged.replace(dest)
+        elif dest.read_bytes() != staged.read_bytes():
+            raise ValueError(f"Conflicting video fingerprint: {dest.name}")
+    cache[key] = dest.name
+    EXPORT_CACHE.write_text(json.dumps(cache, indent=2, sort_keys=True) + "\n")
+    return dest, fresh
+
+
 _export_cache: dict[str, str] | None = None
 
 

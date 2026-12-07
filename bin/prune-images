@@ -20,7 +20,7 @@ GENERATED = {
 }
 IMAGE_SUFFIXES = {
     ".jpeg", ".jpg", ".png", ".webp", ".heic", ".tif", ".tiff",
-    ".gif", ".svg", ".avif", ".ico",
+    ".gif", ".svg", ".avif", ".ico", ".mp4",
 }
 
 
